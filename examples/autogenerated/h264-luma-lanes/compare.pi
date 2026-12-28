@@ -1,0 +1,188 @@
+"""Replay fixed vector instruction traces against the pinned Idriç and FFmpeg observations."""
+import hashlib
+import platform
+import struct
+import subprocess
+import sys
+import tempfile
+from builtins import ValueError, min, max, list
+from pathlib import Path
+from backend.elf64 import write_elf
+
+
+def digest(data ∈ bytes) → str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def fixed_trace(profile ∈ str, source ∈ Path) → bytes:
+    index ← 0
+    required ← ["avx", "avx2"]
+    expected ← "636dc3a1eb3500c3dc32a1f7b143e2583ec2cbcdc8304383c37d97e0248b659f"
+    if profile == "avx512bw":
+        index ← 1
+        required ← ["avx", "avx512f", "avx512bw"]
+        expected ← "e21eefaceffe81a00e1d740cd09cd9718cd09fe2dd3b0aca1f348986b49c6db4"
+    elif profile != "avx2":
+        raise ValueError("choose avx2 or avx512bw")
+    operating_system ∈ str ← platform.system()
+    machine ∈ str ← platform.machine()
+    if operating_system != "Linux" or machine != "x86_64":
+        raise ValueError("requires x86-64 Linux")
+    cpu_lines ∈ list[str] ← Path("/proc/cpuinfo").read_text().splitlines()
+    processors ← 0
+    for line in cpu_lines:
+        if line.startswith("flags"):
+            processors ← processors + 1
+            flags ∈ list[str] ← line.split()
+            for feature in required:
+                if not (feature ∈ flags):
+                    raise ValueError("unsupported CPU profile, missing " + feature)
+    if processors == 0:
+        raise ValueError("no usable CPU feature records")
+    rows ∈ list[str] ← source.read_text().splitlines()
+    code ← b""
+    for row in rows[1:]:
+        fields ∈ list[str] ← row.split("\t")
+        instruction ∈ bytes ← bytes.fromhex(fields[index])
+        code ← code + instruction
+    if digest(code) != expected:
+        raise ValueError("unexpected instruction bytes")
+    return code
+
+
+def constant_plane(value ∈ int) → list[int]:
+    plane ∈ list[int] ← []
+    for index in range(256):
+        plane.append(value)
+    return plane
+
+
+def shifted(plane ∈ list[int], dx ∈ int, dy ∈ int) → list[int]:
+    result ∈ list[int] ← []
+    for row in range(16):
+        for column in range(16):
+            x ∈ int ← min(15, max(0, column + dx))
+            y ∈ int ← min(15, max(0, row + dy))
+            result.append(plane[16 × y + x])
+    return result
+
+
+def run_trace(code ∈ bytes, planes ∈ list[list[int]], shift ∈ int) → list[list[int]]:
+    # Six source planes followed by the rounding bias, shift count and ceiling.
+    if len(planes) != 6:
+        raise ValueError("expected six taps")
+    controls ← [constant_plane(1 << (shift - 1)), constant_plane(shift), constant_plane(255)]
+    payload ∈ bytes ← code.ljust(256, b"\x00")
+    inputs ← planes[:]
+    inputs.extend(controls)
+    for plane in inputs:
+        if len(plane) != 256:
+            raise ValueError("a plane must hold 256 samples")
+        packed ∈ bytes ← b""
+        for sample in plane:
+            word ∈ bytes ← struct.pack("<i", sample)
+            packed ← packed + word
+        payload ← payload + packed
+    with tempfile.TemporaryDirectory() as folder:
+        image ∈ Path ← Path(folder).joinpath("trace.elf")
+        image.write_bytes(write_elf(payload))
+        image.chmod(0o700)
+        actual ∈ bytes ← subprocess.check_output([str(image)], timeout=5)
+    if len(actual) != 3072:
+        raise ValueError("expected three signed dword planes")
+    output ∈ list[list[int]] ← []
+    for offset in range(0, 3072, 1024):
+        samples ∈ list[int] ← list(struct.unpack_from("<256i", actual, offset))
+        output.append(samples)
+    return output
+
+
+def filter_plane(code ∈ bytes, plane ∈ list[int], dx ∈ int, dy ∈ int, shift ∈ int) → list[list[int]]:
+    taps ∈ list[list[int]] ← []
+    for offset in range(-2, 4):
+        taps.append(shifted(plane, dx × offset, dy × offset))
+    return run_trace(code, taps, shift)
+
+
+def average(code ∈ bytes, first ∈ list[int], second ∈ list[int]) → list[int]:
+    # The low byte in each dword holds one previously clipped sample.
+    empty ← constant_plane(0)
+    return run_trace(code, [first, second, empty, empty, empty, empty], 5)[2]
+
+
+def predict(code ∈ bytes, picture ∈ list[int]) → bytes:
+    horizontal ← filter_plane(code, picture, 1, 0, 5)
+    vertical ← filter_plane(code, picture, 0, 1, 5)
+    diagonal ← filter_plane(code, horizontal[0], 0, 1, 10)
+    top ← horizontal[1]
+    left ← vertical[1]
+    centre ← diagonal[1]
+    right ← shifted(left, 1, 0)
+    bottom ← shifted(top, 0, 1)
+    east ← shifted(picture, 1, 0)
+    south ← shifted(picture, 0, 1)
+    phases ← [
+        picture, average(code, picture, top), top, average(code, top, east),
+        average(code, picture, left), average(code, top, left),
+        average(code, top, centre), average(code, top, right),
+        left, average(code, left, centre), centre, average(code, centre, right),
+        average(code, left, south), average(code, left, bottom),
+        average(code, centre, bottom), average(code, right, bottom)]
+    values ∈ list[int] ← []
+    for position in range(256):
+        for phase in phases:
+            values.append(phase[position])
+    return bytes(values)
+
+
+def check_bounds(code ∈ bytes) → None:
+    zero ← constant_plane(0)
+    full ← constant_plane(255)
+    low ← run_trace(code, [zero, full, zero, zero, full, zero], 5)
+    high ← run_trace(code, [full, zero, full, full, zero, full], 5)
+    if low[0] != constant_plane(-2550) or low[1] != zero:
+        raise ValueError("negative undershoot must clip to black")
+    if high[0] != constant_plane(10710) or high[1] != full:
+        raise ValueError("positive overshoot must clip to white")
+    downward ← run_trace(code, [low[0], high[0], low[0], low[0], high[0], low[0]], 10)
+    upward ← run_trace(code, [high[0], low[0], high[0], high[0], low[0], high[0]], 10)
+    if downward[0] != constant_plane(-214200) or downward[1] != zero:
+        raise ValueError("negative diagonal extreme lost")
+    if upward[0] != constant_plane(475320) or upward[1] != full:
+        raise ValueError("positive diagonal extreme lost")
+    if average(code, full, zero) != constant_plane(128):
+        raise ValueError("quarter-sample ties must round upward")
+    grey ← constant_plane(71)
+    if filter_plane(code, grey, 1, 0, 5)[1] != grey:
+        raise ValueError("constant illumination changed")
+
+
+arguments ∈ list[str] ← sys.argv
+if len(arguments) != 4:
+    raise ValueError("expected PROFILE CHECKED_ELF EXPECTED_HEX")
+trace_file ∈ Path ← Path(arguments[0]).resolve().with_name("lanes.tsv")
+profile ← arguments[1]
+trace ← fixed_trace(profile, trace_file)
+control ∈ Path ← Path(arguments[2]).resolve()
+if digest(control.read_bytes()) != "ad71da1ce910e05069c1b6ee12d0362fab015c1ecc8d1c3dc4908a489c9e93bd":
+    raise ValueError("unexpected Idriç scalar ELF")
+reference ∈ bytes ← bytes.fromhex(Path(arguments[3]).read_text())
+if digest(reference) != "9df09e724d6ae66fccb194d9c8708ca7c274506c6c0ad557166a183281728835":
+    raise ValueError("unexpected FFmpeg reference")
+scalar ∈ bytes ← subprocess.check_output([str(control)], timeout=5)
+if scalar != reference:
+    raise ValueError("scalar Idriç bytes differ from FFmpeg")
+check_bounds(trace)
+# Rebuild the original I_PCM picture independently of both prediction streams.
+pattern ← [4, 255, 4, 4, 255, 4, 248, 235, 9, 22, 75, 239, 186, 16, 16, 16]
+picture ∈ list[int] ← []
+for row in range(16):
+    for column in range(16):
+        picture.append(pattern[(3 × row + column) % 16])
+actual ← predict(trace, picture)
+if actual != reference:
+    for index in range(4096):
+        if actual[index] != reference[index]:
+            raise ValueError("unexpected prediction at byte " + str(index))
+    raise ValueError("unexpected prediction size")
+print("PASS", profile, "trace", digest(trace), "4096 bytes", digest(actual))
