@@ -1,0 +1,38 @@
+avx2	avx512bw	operation
+4881ec000c0000	4881ec000c0000	reserve 3072 output bytes on stack
+bf00114000	bf00114000	edi = first of nine input planes at 0x401100
+4889e6	4889e6	rsi = first output plane
+c5fe6f07	62f17e486f07	load v0 = far left
+c5fe6f8f00040000	62f17e486f8f00040000	load v1 = near left
+c5fdfe9700140000	62f17d48fe9700140000	v2 = far left + far right
+c5f5fe9f00100000	62f17548fe9f00100000	v3 = near left + near right
+c5fe6fa700080000	62f17e486fa700080000	load v4 = left
+c5ddfea7000c0000	62f15d48fea7000c0000	v4 = left + right
+c5dd72f402	62f15d4872f402	v4 = 4 × centre pair
+c5ddfae3	62f15d48fae3	v4 = 4 × centre pair − near pair
+c5e572f402	62f1654872f402	v3 = 4 × v4
+c5e5fedc	62f16548fedc	v3 = 5 × v4
+c5edfed3	62f16d48fed3	v2 = unrounded sum
+c5fe7f16	62f17e487f16	store signed intermediate
+c5edfe9700180000	62f16d48fe9700180000	add rounding bias
+c4e26d4697001c0000	62f26d484697001c0000	arithmetic shift each dword
+c5d5efed	62f15548efed	v5 = zero
+c4e26d3dd5	62f26d483dd5	maximum with zero
+c4e26d399700200000	62f26d48399700200000	minimum with 255
+c5fe7f9600040000	62f17e487f9600040000	store clipped result
+c5fde0c1	62f17d48e0c1	average unsigned bytes in v0 and v1 with upward rounding
+c5fe7f8600080000	62f17e487f8600080000	store paired average
+4883c720	4883c740	advance input by vector width
+4883c620	4883c640	advance output by vector width
+81ff00154000	81ff00154000	at end of first 1024-byte plane?
+0f826fffffff	0f824affffff	repeat while below end
+c5f877	c5f877	vzeroupper
+b801000000	b801000000	eax = write
+bf01000000	bf01000000	edi = stdout
+4889e6	4889e6	rsi = output buffer
+ba000c0000	ba000c0000	edx = 3072 bytes
+0f05	0f05	write
+39d0	39d0	check write size
+400f95c7	400f95c7	exit status = 1 on short or failed write
+b83c000000	b83c000000	eax = exit
+0f05	0f05	exit
